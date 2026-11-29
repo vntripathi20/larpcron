@@ -420,9 +420,10 @@ def caption_snippet(caption: str) -> str:
 def _read_studio(page, snippet: str) -> tuple[set, int]:
     """(video ids linked on the page, how often the caption appears)."""
     ids: set = set()
-    links = page.locator(SELECTORS["video_link"])
-    for i in range(min(links.count(), 60)):
-        match = VIDEO_ID.search(links.nth(i).get_attribute("href", timeout=2000) or "")
+    # all links in one call: asking one element at a time times out when the list redraws on a slow Pi
+    hrefs = page.locator(SELECTORS["video_link"]).evaluate_all("els => els.slice(0, 60).map(e => e.getAttribute('href') || '')")
+    for href in hrefs:
+        match = VIDEO_ID.search(href)
         if match:
             ids.add(match.group(1))
     return ids, page.get_by_text(snippet).count() if snippet else 0
@@ -444,7 +445,7 @@ def open_studio(page, snippet: str) -> tuple[set, int]:
         time.sleep(2)
 
 
-def verify_in_studio(page, caption: str, baseline, started: float) -> str:
+def verify_in_studio(page, caption: str, baseline, started: float, accepted: bool = False) -> str:
     """Prove the video exists: a video in TikTok Studio that wasn't there before and was made just now.
 
     TikTok video ids start with the time they were made (id >> 32 is a Unix time). If the rows carry no
@@ -469,8 +470,9 @@ def verify_in_studio(page, caption: str, baseline, started: float) -> str:
         if time.time() >= deadline:
             break
         time.sleep(10)
-    raise NotConfirmed("TikTok took the click, but no new video showed up in TikTok Studio, so this is counted as "
-                       "failed. Check Studio yourself before posting it again."
+    took = "TikTok's server accepted the post (status_code=0)" if accepted else "TikTok took the click"
+    raise NotConfirmed(f"{took}, but no new video showed up in TikTok Studio, so this is counted as failed. "
+                       "Check Studio and your TikTok inbox before posting it again."
                        + (f" Last problem: {problem}" if problem else ""))
 
 
@@ -522,6 +524,7 @@ def _post_with_overlays(page, sess) -> None:
     finally:
         sess.post_shot(page)  # what TikTok showed, success or not
         traffic.report(job.log)
+        sess.accepted = traffic.accepted
     sess.confirmed = True
     job.log(f"TikTok: after Post it showed: {signal}")
 
@@ -534,6 +537,7 @@ class _Traffic:
         self.pending: dict = {}
         self.done: list = []
         self.failed: list = []
+        self.accepted = False  # TikTok's publish request answered status_code 0
         try:
             page.on("request", self._request)
             page.on("response", self._response)
@@ -566,6 +570,8 @@ class _Traffic:
             except Exception:  # noqa: BLE001 - not JSON, or already gone
                 pass
             lines.append(f"POST {where} -> {response.status}{extra}")
+            if "/project/post/" in where and response.status == 200 and " status_code=0" in extra:
+                self.accepted = True
         lines += [f"POST {where} failed: {why}" for where, why in self.failed[-5:]]
         lines += [f"still waiting for an answer: POST {where}" for where in list(self.pending.values())[-5:]]
         for line in list(dict.fromkeys(lines)) or ["no publish request was seen after Post"]:
@@ -577,6 +583,7 @@ class _Attempt(SimpleNamespace):
     clicked = False       # Post was pressed, so a retry could post the video twice
     confirmed = False     # TikTok showed a success signal
     posted_shot = ""
+    accepted = False      # TikTok's server answered the publish request with status_code 0
 
     def post_shot(self, page) -> None:
         """One tiktok-posted-<time>.png per attempt, success or failure. The newest ten are kept."""
@@ -686,7 +693,7 @@ class TikTok(Platform):
                     raise PlatformError("TikTok didn't accept the upload: " + why[:200])
                 if not sess.confirmed:  # never call it posted without having seen TikTok say so
                     raise PlatformError("The Post step never ran, so nothing was posted.")
-                found = verify_in_studio(uploader.page, caption, baseline, started)
+                found = verify_in_studio(uploader.page, caption, baseline, started, sess.accepted)
                 job.log(f"TikTok: confirmed, {found}.")
                 return ("uploaded privately, " if private else "uploaded, ") + found
             except Exception as e:  # noqa: BLE001
