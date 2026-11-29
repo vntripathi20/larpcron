@@ -33,13 +33,24 @@ SELECTORS = {
     "post_button": "[data-e2e='post_video_button']",
     "post_enabled_attr": "data-disabled",                  # "false" once the video has finished processing
     "post_now": r"^\s*Post now\s*$",                       # the "post anyway" button TikTok sometimes asks for
-    "post_confirmation": r"Your video has been uploaded|Video published|\u89c6\u9891\u5df2\u53d1\u5e03",
+    # What counts as "it went through". Only text that is visible on screen counts.
+    "success_text": r"your video (is being|has been) (uploaded|published)|video (has been )?published|\u89c6\u9891\u5df2\u53d1\u5e03",
+    "success_url_part": "tiktokstudio/content",
+    "content_url": "https://www.tiktok.com/tiktokstudio/content",
+    "video_link": "a[href*='/video/']",                     # a row on the content page
+    # What TikTok says when it doesn't: dialogs and toasts containing one of these words.
+    "message_boxes": "[role='alert'], [role='status'], [role='dialog'], [aria-modal='true'], [class*='toast' i]",
+    "error_words": r"fail|couldn.t|could not|unable|limit|try again|violat|review|something went wrong",
 }
 # Never pressed, whatever pop-up shows it: "Turn on" and anything else that would change the account's settings.
 NEVER_PRESS = re.compile(r"turn on|enable|allow|agree|accept|confirm|delete|remove|upgrade", re.IGNORECASE)
 OVERLAY_ROUNDS = 5
 OVERLAY_CLICK_MS = 2500        # short, so looking for pop-ups adds little time
 UPLOAD_WAIT_S = 600            # how long to wait for TikTok to finish processing the video (a Pi uploads slowly)
+ERROR_GRACE_S = 8              # an error message gets this long to be followed by a success before it counts
+STUDIO_LOAD_S = 30             # how long the Studio content list may take to appear
+VERIFY_WAIT_S = 180            # how long a new video may take to show up in Studio
+VIDEO_ID = re.compile(r"/video/(\d{15,21})")
 LOGIN_URL_PARTS = ("/login",)
 # -------------------------------------------------------------------------------------------------------
 
@@ -276,6 +287,151 @@ def visible_overlay(page) -> str | None:
     return None
 
 
+class NotConfirmed(Permanent):
+    """Post was pressed but nothing proves the video is there. Never retried, so nothing gets posted twice."""
+
+
+def page_messages(page) -> list[str]:
+    """The text of the dialogs and toasts that are showing right now."""
+    found: list[str] = []
+    try:
+        boxes = page.locator(SELECTORS["message_boxes"])
+        for i in range(min(boxes.count(), 12)):
+            box = boxes.nth(i)
+            if not box.is_visible():
+                continue
+            text = " ".join((box.inner_text(timeout=1000) or "").split())
+            if text and len(text) <= 400 and text not in found:
+                found.append(text)
+    except Exception:  # noqa: BLE001 - the page may be navigating
+        pass
+    return found
+
+
+def success_signal(page) -> str | None:
+    """What shows that TikTok took the video: the Studio content page, or a visible success message."""
+    if SELECTORS["success_url_part"] in page.url:
+        return "TikTok Studio's content page opened"
+    try:
+        hits = page.get_by_text(_rx("success_text"))
+        for i in range(min(hits.count(), 5)):
+            if hits.nth(i).is_visible():  # hidden text doesn't count
+                return " ".join((hits.nth(i).inner_text(timeout=1000) or "").split())[:200]
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _wait_for_outcome(page, sess, before: set) -> str:
+    """Watch the page after Post was pressed. Returns the success signal, or raises NotConfirmed with whatever
+    TikTok said. `before` is the text that was already on screen, which doesn't count."""
+    from .. import job
+
+    deadline = time.time() + sess.action_ms / 1000
+    logged = set(before)
+    last, error, error_since, repressed = "", "", None, False
+    while True:
+        messages = [m for m in page_messages(page) if m not in before]
+        for m in messages:
+            if m not in logged:
+                logged.add(m)
+                last = m
+                job.log(f"TikTok says: {m[:200]}")
+        signal = success_signal(page)
+        if signal:
+            return signal
+        confirm = page.get_by_role("button", name=_rx("post_now"))
+        if _visible(confirm) and _press(confirm):  # "Continue to post?"
+            job.log("TikTok asked to confirm, pressed Post now.")
+            error, error_since = "", None
+            time.sleep(1)
+            continue
+        if _visible(page.get_by_text(_rx("checks_modal"))):
+            what = _dismiss_once(page)  # declines it with Cancel
+            job.log(f"TikTok: dismissed a pop-up ({what})")
+            post = page.locator(SELECTORS["post_button"])
+            if not repressed and _visible(post):  # the modal swallowed the click
+                repressed = True
+                _press(post)
+            time.sleep(1)
+            continue
+        bad = [m for m in messages if _rx("error_words").search(m)]
+        if bad:
+            error = bad[0]
+            error_since = error_since or time.time()
+        if error_since and time.time() - error_since >= ERROR_GRACE_S:
+            raise NotConfirmed(f"TikTok didn't post the video. It said: {error[:200]}")
+        if time.time() >= deadline:
+            break
+        time.sleep(1)
+    said = error or last
+    raise NotConfirmed(f"TikTok showed no sign that the post went through within {sess.action_ms // 1000} seconds."
+                       + (f" It said: {said[:200]}" if said else ""))
+
+
+def caption_snippet(caption: str) -> str:
+    """The start of the caption without hashtags, which is what to look for in Studio."""
+    text = " ".join(caption.split("#")[0].split()) or " ".join(caption.split())
+    return text[:30].strip()
+
+
+def _read_studio(page, snippet: str) -> tuple[set, int]:
+    """(video ids linked on the page, how often the caption appears)."""
+    ids: set = set()
+    links = page.locator(SELECTORS["video_link"])
+    for i in range(min(links.count(), 60)):
+        match = VIDEO_ID.search(links.nth(i).get_attribute("href", timeout=2000) or "")
+        if match:
+            ids.add(match.group(1))
+    return ids, page.get_by_text(snippet).count() if snippet else 0
+
+
+def open_studio(page, snippet: str) -> tuple[set, int]:
+    """Open the Studio content page and give its list a little time to fill in."""
+    page.goto(SELECTORS["content_url"])
+    if any(part in page.url for part in LOGIN_URL_PARTS):
+        raise CookieExpired(EXPIRED)
+    deadline = time.time() + STUDIO_LOAD_S
+    while True:
+        ids, count = _read_studio(page, snippet)
+        if ids or count or time.time() >= deadline:
+            if ids or count:
+                time.sleep(3)  # let the rest of the rows arrive
+                ids, count = _read_studio(page, snippet)
+            return ids, count
+        time.sleep(2)
+
+
+def verify_in_studio(page, caption: str, baseline, started: float) -> str:
+    """Prove the video exists: a video in TikTok Studio that wasn't there before and was made just now.
+
+    TikTok video ids start with the time they were made (id >> 32 is a Unix time). If the rows carry no
+    links, the caption appearing more often than before the upload counts instead."""
+    snippet = caption_snippet(caption)
+    old_ids, old_count = baseline if baseline else (set(), None)
+    slack = 900 if baseline else 180
+    deadline = time.time() + VERIFY_WAIT_S
+    problem = ""
+    while True:
+        try:
+            ids, count = open_studio(page, snippet)
+            fresh = sorted(i for i in ids - old_ids if (int(i) >> 32) >= started - slack)
+            if fresh:
+                return f"video {fresh[-1]} is in TikTok Studio"
+            if not ids and old_count is not None and count > old_count:
+                return "the caption is in TikTok Studio"
+        except CookieExpired:
+            raise
+        except Exception as e:  # noqa: BLE001 - try again until the time is up
+            problem = str(e).strip().splitlines()[0][:150]
+        if time.time() >= deadline:
+            break
+        time.sleep(10)
+    raise NotConfirmed("TikTok took the click, but no new video showed up in TikTok Studio, so this is counted as "
+                       "failed. Check Studio yourself before posting it again."
+                       + (f" Last problem: {problem}" if problem else ""))
+
+
 def _post_with_overlays(page, sess) -> None:
     """The last step, replacing tiktok-uploader's own: clear pop-ups, wait until Post is enabled, make sure
     nothing covers it, then click it through Playwright. The library's fallback runs a script that fails with
@@ -301,6 +457,7 @@ def _post_with_overlays(page, sess) -> None:
     left = visible_overlay(page)
     if left:
         raise PlatformError(f"TikTok has {left} covering the Post button that couldn't be closed." + sess.shot(page))
+    before = set(page_messages(page))
     try:
         post.first.scroll_into_view_if_needed(timeout=sess.action_ms)
         post.first.click(timeout=sess.action_ms)
@@ -311,21 +468,35 @@ def _post_with_overlays(page, sess) -> None:
         except Exception:  # noqa: BLE001
             raise PlatformError("TikTok's Post button couldn't be clicked: "
                                 + str(first).strip().splitlines()[0][:150] + sess.shot(page)) from None
+    sess.clicked = True
+    job.log("TikTok: pressed Post, waiting for TikTok's answer.")
     try:
-        now = page.get_by_role("button", name=_rx("post_now"))
-        if _visible(now):
-            now.first.click(timeout=OVERLAY_CLICK_MS)
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        page.get_by_text(_rx("post_confirmation")).first.wait_for(state="attached", timeout=sess.action_ms)
-    except Exception:  # noqa: BLE001
-        raise PlatformError("TikTok didn't confirm that the video was posted." + sess.shot(page)) from None
-    job.log("TikTok: Post pressed and confirmed.")
+        signal = _wait_for_outcome(page, sess, before)
+    except PlatformError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise NotConfirmed("Lost track of TikTok after pressing Post: " + str(e).strip().splitlines()[0][:150]) from None
+    finally:
+        sess.post_shot(page)  # what TikTok showed, success or not
+    sess.confirmed = True
+    job.log(f"TikTok: after Post it showed: {signal}")
 
 
 class _Attempt(SimpleNamespace):
     """State of one upload attempt: what the browser session needs and what went wrong in the library."""
+    clicked = False       # Post was pressed, so a retry could post the video twice
+    confirmed = False     # TikTok showed a success signal
+    posted_shot = ""
+
+    def post_shot(self, page) -> None:
+        """One tiktok-posted-<time>.png per attempt, success or failure. The newest ten are kept."""
+        if self.posted_shot:
+            return
+        from .. import job
+
+        self.posted_shot = save_debug_screenshot(page, "tiktok-posted")
+        if self.posted_shot:
+            job.log(f"TikTok: screenshot of this attempt: data/debug/{self.posted_shot}")
 
     def shot(self, page) -> str:
         """Save a debug screenshot (once per attempt) and return ' (screenshot: data/debug/name)' or ''."""
@@ -382,6 +553,8 @@ class TikTok(Platform):
     def _upload_once(self, video_path: Path, caption: str, private: bool, cfg: dict) -> str:
         from tiktok_uploader.upload import TikTokUploader
 
+        from .. import job
+
         uploader = None
         with _quiet_library() as messages, _light_browser(cfg) as sess:
             try:
@@ -402,6 +575,14 @@ class TikTok(Platform):
                     raise
                 except Exception as e:  # noqa: BLE001
                     raise _classify(e) from None
+                try:  # what is in Studio now, so a new video can be told apart afterwards
+                    baseline = open_studio(uploader.page, caption_snippet(caption))
+                except CookieExpired:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    baseline = None
+                    job.log("TikTok: couldn't read Studio before uploading: " + str(e).strip().splitlines()[0][:150])
+                started = time.time()
                 video = {"path": str(video_path), "description": caption,
                          "visibility": "only_you" if private else "everyone"}
                 failed = uploader.upload_videos([video])
@@ -413,16 +594,22 @@ class TikTok(Platform):
                     if re.search(r"InsufficientAuth|log ?in", why, re.IGNORECASE):
                         raise CookieExpired(EXPIRED)
                     raise PlatformError("TikTok didn't accept the upload: " + why[:200])
-                return "uploaded privately" if private else "uploaded"
-            except PlatformError as e:
-                self._screenshot(uploader, e, sess)
-                raise
+                if not sess.confirmed:  # never call it posted without having seen TikTok say so
+                    raise PlatformError("The Post step never ran, so nothing was posted.")
+                found = verify_in_studio(uploader.page, caption, baseline, started)
+                job.log(f"TikTok: confirmed, {found}.")
+                return ("uploaded privately, " if private else "uploaded, ") + found
             except Exception as e:  # noqa: BLE001
-                err = _classify(e) if not isinstance(e, PlatformError) else e
+                err = e if isinstance(e, PlatformError) else _classify(e)
+                if sess.clicked and not isinstance(err, Permanent):
+                    err = NotConfirmed(str(err))  # no retry: the video may already be there
                 self._screenshot(uploader, err, sess)
                 raise err from None
             finally:
                 if uploader is not None:
+                    page = getattr(uploader, "_page", None)
+                    if page is not None:
+                        sess.post_shot(page)  # attempts that never reached Post get one too
                     uploader.close()
 
     def _screenshot(self, uploader, err: Exception, sess) -> None:

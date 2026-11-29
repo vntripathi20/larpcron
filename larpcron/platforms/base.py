@@ -107,7 +107,7 @@ def save_debug_screenshot(page, key: str) -> str:
         folder.mkdir(parents=True, exist_ok=True)
         dest = folder / f"{key}-{time.strftime('%Y%m%d-%H%M%S')}.png"
         page.screenshot(path=str(dest), full_page=True, timeout=15000)
-        for old in sorted(folder.glob(f"{key}-*.png"))[:-10]:  # keep the newest ten per platform
+        for old in sorted(folder.glob(f"{key}-[0-9]*.png"))[:-10]:  # keep the newest ten per platform
             old.unlink(missing_ok=True)
         return dest.name
     except Exception:  # noqa: BLE001 - a missing screenshot must never hide the real error
