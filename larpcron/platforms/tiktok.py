@@ -26,7 +26,8 @@ SELECTORS = {
     "got_it": r"^\s*Got it\s*$",                           # the "New editing features added" tip card
     "tip_text": r"new editing features",                   # only used to name the tip in the log
     "checks_modal": r"automatic content checks",           # the "Turn on automatic content checks?" modal
-    "modal_cancel": r"^\s*Cancel\s*$",                     # the ONLY button we press on that modal
+    "exit_modal": r"are you sure you want to exit",        # "your progress will not be saved": we stay
+    "modal_cancel": r"^\s*Cancel\s*$",                     # the ONLY button we press on those two modals
     "close_names": r"^\s*(close|dismiss|not now|maybe later|skip|\u00d7|x)\s*$",  # for any other pop-up
     "dialog": "[role='dialog'], [aria-modal='true']",
     # The final step.
@@ -43,13 +44,15 @@ SELECTORS = {
     "error_words": r"fail|couldn.t|could not|unable|limit|try again|violat|review|something went wrong",
 }
 # Never pressed, whatever pop-up shows it: "Turn on" and anything else that would change the account's settings.
-NEVER_PRESS = re.compile(r"turn on|enable|allow|agree|accept|confirm|delete|remove|upgrade", re.IGNORECASE)
+NEVER_PRESS = re.compile(r"turn on|enable|allow|agree|accept|confirm|delete|remove|upgrade|exit|discard|leave", re.IGNORECASE)
 OVERLAY_ROUNDS = 5
 OVERLAY_CLICK_MS = 2500        # short, so looking for pop-ups adds little time
 UPLOAD_WAIT_S = 600            # how long to wait for TikTok to finish processing the video (a Pi uploads slowly)
 ERROR_GRACE_S = 8              # an error message gets this long to be followed by a success before it counts
 STUDIO_LOAD_S = 30             # how long the Studio content list may take to appear
 VERIFY_WAIT_S = 180            # how long a new video may take to show up in Studio
+FINISH_WAIT_S = 300            # after "published" shows, how long to stay while TikTok is still sending the post
+SETTLE_S = 10                  # a last pause once the Post button is gone, before leaving the page
 VIDEO_ID = re.compile(r"/video/(\d{15,21})")
 LOGIN_URL_PARTS = ("/login",)
 # -------------------------------------------------------------------------------------------------------
@@ -216,17 +219,20 @@ def _rx(key: str):
 def _dismiss_once(page) -> str | None:
     """Close one pop-up if one is showing. Returns what it was, or None when nothing was there."""
     S = SELECTORS
-    # 1. "Turn on automatic content checks?" Press Cancel inside that modal, never Turn on.
-    heading = page.get_by_text(_rx("checks_modal"))
-    if _visible(heading):
+    # 1. "Turn on automatic content checks?" and "Are you sure you want to exit?": press Cancel inside that
+    # modal, never Turn on and never Exit.
+    for key, label in (("exit_modal", "exit confirmation, staying on the page"), ("checks_modal", "content checks")):
+        heading = page.get_by_text(_rx(key))
+        if not _visible(heading):
+            continue
         box = heading.first.locator("xpath=ancestor::*[.//button[normalize-space(.)='Cancel']][1]")
         cancel = box.get_by_role("button", name=_rx("modal_cancel"))
         if not _visible(cancel):
             cancel = box.get_by_text(_rx("modal_cancel"))
         if _press(cancel):
-            return "content checks"
+            return label
         page.keyboard.press("Escape")  # no Cancel found: Escape declines it too
-        return "content checks (Escape)"
+        return label + " (Escape)"
     # 2. The tip card with a "Got it" button.
     got_it = page.get_by_role("button", name=_rx("got_it"))
     if not _visible(got_it):
@@ -278,6 +284,8 @@ def dismiss_overlays(page, log=None) -> list[str]:
 def visible_overlay(page) -> str | None:
     """What is still covering the page, or None."""
     S = SELECTORS
+    if _visible(page.get_by_text(_rx("exit_modal"))):
+        return "the exit confirmation"
     if _visible(page.get_by_text(_rx("checks_modal"))):
         return "the automatic content checks modal"
     if _visible(page.get_by_role("button", name=_rx("got_it"))):
@@ -324,22 +332,38 @@ def success_signal(page) -> str | None:
 
 def _wait_for_outcome(page, sess, before: set) -> str:
     """Watch the page after Post was pressed. Returns the success signal, or raises NotConfirmed with whatever
-    TikTok said. `before` is the text that was already on screen, which doesn't count."""
+    TikTok said. `before` is the text that was already on screen, which doesn't count.
+
+    Returning means "safe to leave the page". TikTok can show its published message while the Post button is
+    still spinning, and leaving or closing the page then throws the post away. So after that message we stay
+    until TikTok moves on by itself: its content page opens or the Post button goes away."""
     from .. import job
 
     deadline = time.time() + sess.action_ms / 1000
     logged = set(before)
     last, error, error_since, repressed = "", "", None, False
+    published, finish_by = "", 0.0
+    post = page.locator(SELECTORS["post_button"])
     while True:
+        # The time limits are checked first, so a pop-up that keeps coming back can never hang the upload.
+        if published and time.time() >= finish_by:
+            job.log(f"TikTok: the Post button was still there after {FINISH_WAIT_S} seconds. Checking Studio.")
+            return published
+        if not published and time.time() >= deadline:
+            break
         messages = [m for m in page_messages(page) if m not in before]
         for m in messages:
             if m not in logged:
                 logged.add(m)
                 last = m
                 job.log(f"TikTok says: {m[:200]}")
-        signal = success_signal(page)
-        if signal:
-            return signal
+        if SELECTORS["success_url_part"] in page.url:
+            return published or "TikTok Studio's content page opened"
+        if _visible(page.get_by_text(_rx("exit_modal"))):
+            what = _dismiss_once(page)  # Cancel: stay
+            job.log(f"TikTok: dismissed a pop-up ({what})")
+            time.sleep(1)
+            continue
         confirm = page.get_by_role("button", name=_rx("post_now"))
         if _visible(confirm) and _press(confirm):  # "Continue to post?"
             job.log("TikTok asked to confirm, pressed Post now.")
@@ -349,10 +373,20 @@ def _wait_for_outcome(page, sess, before: set) -> str:
         if _visible(page.get_by_text(_rx("checks_modal"))):
             what = _dismiss_once(page)  # declines it with Cancel
             job.log(f"TikTok: dismissed a pop-up ({what})")
-            post = page.locator(SELECTORS["post_button"])
-            if not repressed and _visible(post):  # the modal swallowed the click
+            if not repressed and not published and _visible(post):  # the modal swallowed the click
                 repressed = True
                 _press(post)
+            time.sleep(1)
+            continue
+        if not published:
+            published = success_signal(page) or ""
+            if published:
+                finish_by = time.time() + FINISH_WAIT_S
+                job.log(f"TikTok shows \"{published}\". Staying on the page until it has finished sending.")
+        if published:
+            if not _visible(post):
+                time.sleep(SETTLE_S)
+                return published
             time.sleep(1)
             continue
         bad = [m for m in messages if _rx("error_words").search(m)]
@@ -361,8 +395,6 @@ def _wait_for_outcome(page, sess, before: set) -> str:
             error_since = error_since or time.time()
         if error_since and time.time() - error_since >= ERROR_GRACE_S:
             raise NotConfirmed(f"TikTok didn't post the video. It said: {error[:200]}")
-        if time.time() >= deadline:
-            break
         time.sleep(1)
     said = error or last
     raise NotConfirmed(f"TikTok showed no sign that the post went through within {sess.action_ms // 1000} seconds."
