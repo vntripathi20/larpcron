@@ -10,6 +10,7 @@ import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 from .. import config
 from . import browser as browser_helpers
@@ -46,14 +47,15 @@ SELECTORS = {
 # Never pressed, whatever pop-up shows it: "Turn on" and anything else that would change the account's settings.
 NEVER_PRESS = re.compile(r"turn on|enable|allow|agree|accept|confirm|delete|remove|upgrade|exit|discard|leave", re.IGNORECASE)
 OVERLAY_ROUNDS = 5
-OVERLAY_CLICK_MS = 2500        # short, so looking for pop-ups adds little time
+OVERLAY_CLICK_MS = 8000        # a Pi 3 needs several seconds just to click a pop-up's button
 UPLOAD_WAIT_S = 600            # how long to wait for TikTok to finish processing the video (a Pi uploads slowly)
 ERROR_GRACE_S = 8              # an error message gets this long to be followed by a success before it counts
 STUDIO_LOAD_S = 30             # how long the Studio content list may take to appear
 VERIFY_WAIT_S = 180            # how long a new video may take to show up in Studio
-FINISH_WAIT_S = 300            # after "published" shows, how long to stay while TikTok is still sending the post
+FINISH_WAIT_S = 600            # how long to stay on the page while TikTok is still sending the post
 SETTLE_S = 10                  # a last pause once the Post button is gone, before leaving the page
 VIDEO_ID = re.compile(r"/video/(\d{15,21})")
+PUBLISH_PATH = re.compile(r"post|publish|project|aweme", re.IGNORECASE)  # requests worth noting after Post
 LOGIN_URL_PARTS = ("/login",)
 # -------------------------------------------------------------------------------------------------------
 
@@ -119,9 +121,10 @@ def _light_browser(cfg: dict):
         pw = sync_playwright().start()
         started.append(pw)
         browser = pw.chromium.launch(headless=True, args=browser_helpers.launch_args())
+        # The library's own user agent claims Chrome 58 (2017). Say what is really running instead.
         context = browser.new_context(viewport=browser_helpers.VIEWPORT, locale="en-US",
-                                      user_agent=tiktok_uploader.config.disguising.user_agent)
-        context.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
+                                      user_agent=browser_helpers.chrome_user_agent(browser.version))
+        context.add_init_script(browser_helpers.HIDE_WEBDRIVER)
         page = context.new_page()
         browser_helpers.tune_page(page, "tiktok", "TikTok", nav_ms, action_ms)
         lights.append(browser_helpers.LightPage(page).on())  # no images, fonts, media or analytics until the login is checked
@@ -343,6 +346,7 @@ def _wait_for_outcome(page, sess, before: set) -> str:
     logged = set(before)
     last, error, error_since, repressed = "", "", None, False
     published, finish_by = "", 0.0
+    clicked_at, extended = time.time(), False
     post = page.locator(SELECTORS["post_button"])
     while True:
         # The time limits are checked first, so a pop-up that keeps coming back can never hang the upload.
@@ -350,6 +354,12 @@ def _wait_for_outcome(page, sess, before: set) -> str:
             job.log(f"TikTok: the Post button was still there after {FINISH_WAIT_S} seconds. Checking Studio.")
             return published
         if not published and time.time() >= deadline:
+            # On a Pi the Post button can spin for minutes. Closing the browser then would throw the post away.
+            if not extended and not error and _visible(post):
+                extended = True
+                deadline = max(deadline, clicked_at + FINISH_WAIT_S)
+                job.log(f"TikTok is still on the upload page, waiting up to {FINISH_WAIT_S} seconds in all.")
+                continue
             break
         messages = [m for m in page_messages(page) if m not in before]
         for m in messages:
@@ -397,7 +407,7 @@ def _wait_for_outcome(page, sess, before: set) -> str:
             raise NotConfirmed(f"TikTok didn't post the video. It said: {error[:200]}")
         time.sleep(1)
     said = error or last
-    raise NotConfirmed(f"TikTok showed no sign that the post went through within {sess.action_ms // 1000} seconds."
+    raise NotConfirmed(f"TikTok showed no sign that the post went through within {int(time.time() - clicked_at)} seconds."
                        + (f" It said: {said[:200]}" if said else ""))
 
 
@@ -490,6 +500,7 @@ def _post_with_overlays(page, sess) -> None:
     if left:
         raise PlatformError(f"TikTok has {left} covering the Post button that couldn't be closed." + sess.shot(page))
     before = set(page_messages(page))
+    traffic = _Traffic(page)
     try:
         post.first.scroll_into_view_if_needed(timeout=sess.action_ms)
         post.first.click(timeout=sess.action_ms)
@@ -510,8 +521,55 @@ def _post_with_overlays(page, sess) -> None:
         raise NotConfirmed("Lost track of TikTok after pressing Post: " + str(e).strip().splitlines()[0][:150]) from None
     finally:
         sess.post_shot(page)  # what TikTok showed, success or not
+        traffic.report(job.log)
     sess.confirmed = True
     job.log(f"TikTok: after Post it showed: {signal}")
+
+
+class _Traffic:
+    """Notes what TikTok's servers answer once Post is pressed, for the journal. Only the method, host and path
+    are kept, never query strings, headers or cookies, plus TikTok's own status_code and status_msg."""
+
+    def __init__(self, page):
+        self.pending: dict = {}
+        self.done: list = []
+        self.failed: list = []
+        try:
+            page.on("request", self._request)
+            page.on("response", self._response)
+            page.on("requestfailed", self._failed)
+        except Exception:  # noqa: BLE001 - notes are optional
+            pass
+
+    def _request(self, request):
+        url = urlparse(request.url)
+        if request.method == "POST" and PUBLISH_PATH.search(url.path):
+            self.pending[request] = f"{url.hostname}{url.path}"
+
+    def _response(self, response):
+        where = self.pending.pop(response.request, None)
+        if where:
+            self.done.append((where, response))
+
+    def _failed(self, request):
+        where = self.pending.pop(request, None)
+        if where:
+            self.failed.append((where, request.failure))
+
+    def report(self, log) -> None:
+        lines: list[str] = []
+        for where, response in self.done[-20:]:
+            extra = ""
+            try:
+                body = response.json()
+                extra = "".join(f" {k}={str(body[k])[:120]}" for k in ("status_code", "status_msg") if k in body)
+            except Exception:  # noqa: BLE001 - not JSON, or already gone
+                pass
+            lines.append(f"POST {where} -> {response.status}{extra}")
+        lines += [f"POST {where} failed: {why}" for where, why in self.failed[-5:]]
+        lines += [f"still waiting for an answer: POST {where}" for where in list(self.pending.values())[-5:]]
+        for line in list(dict.fromkeys(lines)) or ["no publish request was seen after Post"]:
+            log(f"TikTok network: {line}")
 
 
 class _Attempt(SimpleNamespace):
