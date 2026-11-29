@@ -97,6 +97,8 @@
   .savebar .in { max-width:900px; margin:0 auto; padding:10px 16px; display:flex; gap:12px; align-items:center; }
   .savebar .msg { margin-right:auto; color:var(--muted); font-size:14px; }
   .savebar .msg.dirty { color:var(--warn); font-weight:600; }
+  .js .savebar { display:none; }        /* only there while something is unsaved; always there without scripts */
+  .js .savebar.show { display:block; }
 
   .js section.tab { display:none; } .js section.tab.active { display:block; }
   @media (max-width:700px) { .status { display:none; } }
@@ -530,9 +532,10 @@ document.documentElement.classList.add('js');
   document.querySelectorAll('[data-goto]').forEach(function (a) { a.onclick = function (e) { e.preventDefault(); show(a.dataset.goto); }; });
   show((location.hash || '').slice(1) || load('tab') || 'home');
 
-  var msg = document.getElementById('saveMsg');
-  function markDirty() { dirty = true; msg.textContent = 'You have unsaved changes.'; msg.className = 'msg dirty'; }
-  form.addEventListener('input', markDirty);
+  var msg = document.getElementById('saveMsg'), bar = document.querySelector('.savebar');
+  function markDirty() { dirty = true; msg.textContent = 'You have unsaved changes.'; msg.className = 'msg dirty'; bar.classList.add('show'); }
+  // the cookie boxes have no name: they save through their own buttons, so typing there isn't a settings change
+  form.addEventListener('input', function (e) { if (e.target.name) markDirty(); });
 
   // Schedule tab: show only the block for the chosen mode, and quick day picks
   function modeBlocks() {
@@ -634,7 +637,7 @@ document.documentElement.classList.add('js');
     btns.forEach(function (b) { b.disabled = true; });
     fetch('/settings?run=' + kind, { method: 'POST', body: new FormData(form), credentials: 'same-origin', redirect: 'manual' })
       .then(function () {
-        dirty = false; msg.textContent = 'No unsaved changes.'; msg.className = 'msg';
+        dirty = false; msg.textContent = 'No unsaved changes.'; msg.className = 'msg'; bar.classList.remove('show');
         watching = true; refreshChrome(); start();
       })
       .catch(function () {
